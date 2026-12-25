@@ -56,8 +56,20 @@ jobs:
           git fetch --tags origin main
           git checkout -B main origin/main
           latest_tag="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
-          if [ -n "$latest_tag" ] && git merge-base --is-ancestor "$GITHUB_SHA" "$latest_tag"; then
-            echo "already_released=true" >> "$GITHUB_OUTPUT"
+          # -- A push releases if anything shippable changed between the latest tag and the pushed commit, whichever
+          # -- push brought it: the release of an earlier push may have failed because this one landed. Code that
+          # -- landed after this commit does not count: this run did not test it, and it has its own run.
+          # -- Without a tag, or if git diff fails, it releases. A manual run releases any commit newer than the tag.
+          nothing_to_release() {
+            [ -n "$latest_tag" ] || return 1
+            if git merge-base --is-ancestor "$GITHUB_SHA" "$latest_tag"; then return 0; fi
+            [ "$GITHUB_EVENT_NAME" = "push" ] || return 1
+            git diff --quiet --no-renames "$latest_tag" "$GITHUB_SHA" -- . \
+              ':(exclude)planning/' ':(exclude)context/' ':(exclude)docs/' ':(exclude).github/' \
+              ':(exclude,icase)*.md' ':(exclude).gitignore'
+          }
+          if nothing_to_release; then
+            echo "nothing_to_release=true" >> "$GITHUB_OUTPUT"
           fi
 
       # Determine bump level: check PR labels if this is a merged PR, else default to patch
@@ -65,36 +77,17 @@ jobs:
         id: bump_level
         uses: actions/github-script@v8
         env:
-          ALREADY_RELEASED: ${{ steps.sync.outputs.already_released }}
+          NOTHING_TO_RELEASE: ${{ steps.sync.outputs.nothing_to_release }}
         with:
           script: |
-            // An earlier run already released this commit (it bumped from a later main).
-            if (process.env.ALREADY_RELEASED === 'true') {
+            // The sync step found nothing new to release.
+            if (process.env.NOTHING_TO_RELEASE === 'true') {
               core.setOutput('level', 'none');
               return;
             }
             if (context.eventName === 'workflow_dispatch') {
               core.setOutput('level', 'patch');
               return;
-            }
-            // No release when the push changed nothing shippable (planning
-            // docs, context, markdown, CI config). On any doubt (compare
-            // fails, file list truncated) fall through to releasing.
-            const NON_RELEASE = [/^planning\//, /^context\//, /^docs\//, /^\.github\//, /\.md$/i, /^\.gitignore$/];
-            try {
-              const { data: cmp } = await github.rest.repos.compareCommits({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                base: context.payload.before,
-                head: context.payload.after,
-              });
-              const files = (cmp.files || []).map(f => f.filename);
-              if (files.length > 0 && files.every(f => NON_RELEASE.some(rx => rx.test(f)))) {
-                core.setOutput('level', 'none');
-                return;
-              }
-            } catch (e) {
-              core.info(`compare failed (${e.message}); defaulting to release`);
             }
             const commits = context.payload.commits || [];
             const mergeCommit = commits.find(c => c.message.startsWith('Merge pull request'));
