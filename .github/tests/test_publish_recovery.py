@@ -1,4 +1,4 @@
-"""The release job in ci.yml: a version whose build or PyPI upload failed can still be published.
+"""The release job in ci.yml: a version whose build, PyPI upload or GitHub Release failed can still be finished.
 
 The same file in honeybee_REVIVE, PH_units, honeybee_ref and PH_ADORB: change all four together.
 It is not under tests/ because a change there releases a version.
@@ -16,9 +16,17 @@ import pytest
 from test_release_job import NODE_STUB, WORKFLOW, _git, _script
 
 ROOT = WORKFLOW.parent.parent.parent
-_spec = importlib.util.spec_from_file_location("is_on_pypi", ROOT / ".github" / "scripts" / "is_on_pypi.py")
-script = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(script)
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / ".github" / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+script = _load("is_on_pypi")
+release_script = _load("has_github_release")
 
 
 def _answer(monkeypatch, *types, status=200):
@@ -48,24 +56,63 @@ def test_a_pypi_outage_is_an_error_not_a_missing_version(monkeypatch):
         script.is_on_pypi("a-package", "2.0.1")
 
 
+def _release_answer(monkeypatch, status=200):
+    def urlopen(request, timeout):
+        assert request.full_url == "https://api.github.com/repos/owner/repo/releases/tags/v2.0.1"
+        assert request.get_header("Authorization") == "Bearer token"
+        if status != 200:
+            raise urllib.error.HTTPError(request.full_url, status, "", {}, None)
+        return io.StringIO("{}")
+
+    monkeypatch.setattr(release_script.urllib.request, "urlopen", urlopen)
+
+
+@pytest.mark.parametrize("status, found", [(200, True), (404, False)])
+def test_a_github_release_is_found_only_if_github_has_it(monkeypatch, status, found):
+    _release_answer(monkeypatch, status=status)
+    assert release_script.has_github_release("v2.0.1", "owner/repo", "token") is found
+
+
+def test_a_github_outage_is_an_error_not_a_missing_release(monkeypatch):
+    _release_answer(monkeypatch, status=503)
+    with pytest.raises(urllib.error.HTTPError):
+        release_script.has_github_release("v2.0.1", "owner/repo", "token")
+
+
 @pytest.mark.parametrize(
-    "event, attempt, tag, answer, expected",
+    "event, attempt, tag, on_pypi, has_release, expected",
     [
-        ("push", 1, "v2.0.1", "false", ""),  # -- PyPI may not list a version it just received
-        ("push", 2, "v2.0.1", "false", "v2.0.1"),
-        ("workflow_dispatch", 1, "v2.0.1", "false", "v2.0.1"),
-        ("workflow_dispatch", 1, "v2.0.1", "true", ""),
-        ("workflow_dispatch", 1, "", "false", ""),  # -- nothing was ever released
-        ("workflow_dispatch", 1, "v2.0.1", None, "stops"),  # -- PyPI is down
+        ("push", 1, "v2.0.1", "false", "false", ""),  # -- PyPI may not list a version it just received
+        ("push", 1, "v2.0.1", None, None, ""),  # -- asks neither, so an outage cannot stop a normal push
+        ("push", 2, "v2.0.1", "false", "false", "v2.0.1"),
+        ("workflow_dispatch", 1, "v2.0.1", "false", "false", "v2.0.1"),
+        ("workflow_dispatch", 1, "v2.0.1", "false", None, "v2.0.1"),  # -- GitHub is not asked: the run makes it anyway
+        ("push", 2, "v2.0.1", "true", "false", "v2.0.1"),  # -- only the GitHub Release is missing
+        ("workflow_dispatch", 1, "v2.0.1", "true", "false", "v2.0.1"),
+        ("push", 2, "v2.0.1", "true", "true", ""),
+        ("workflow_dispatch", 1, "v2.0.1", "true", "true", ""),
+        ("workflow_dispatch", 1, "", "false", "false", ""),  # -- nothing was ever released
+        ("workflow_dispatch", 1, "v2.0.1", None, "true", "stops"),  # -- PyPI is down
+        ("workflow_dispatch", 1, "v2.0.1", "true", None, "stops"),  # -- GitHub is down
+        ("push", 2, "v2.0.1", "true", None, "stops"),
     ],
 )
-def test_only_a_manual_run_or_a_re_run_finds_an_unpublished_tag(tmp_path, event, attempt, tag, answer, expected):
+def test_only_a_manual_run_or_a_re_run_finds_an_unfinished_release(
+    tmp_path, event, attempt, tag, on_pypi, has_release, expected
+):
     name = re.search(r'^name = "(.+)"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.MULTILINE).group(1)
     output, python = tmp_path / "output", tmp_path / "python"
     output.touch()
-    # -- Stands in for the script, and answers only for this repository's own package and the tag's version.
-    reply = "exit 1" if answer is None else f"echo {answer}"
-    python.write_text(f'#!/bin/sh\n[ "$*" = ".github/scripts/is_on_pypi.py {name} 2.0.1" ] || exit 2\n{reply}\n')
+    # -- Stands in for both scripts, and answers only for this repository's own package and the latest tag.
+    pypi_reply, release_reply = ("exit 1" if a is None else f"echo {a}" for a in (on_pypi, has_release))
+    python.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        f'  ".github/scripts/is_on_pypi.py {name} 2.0.1") {pypi_reply} ;;\n'
+        f'  ".github/scripts/has_github_release.py v2.0.1") {release_reply} ;;\n'
+        "  *) exit 2 ;;\n"
+        "esac\n"
+    )
     python.chmod(0o755)
     env = dict(
         os.environ,
@@ -75,7 +122,7 @@ def test_only_a_manual_run_or_a_re_run_finds_an_unpublished_tag(tmp_path, event,
         GITHUB_RUN_ATTEMPT=str(attempt),
         GITHUB_OUTPUT=str(output),
     )
-    done = subprocess.run(["bash", "-e", "-c", _script("Find a tag that is not on PyPI", "run")], env=env)
+    done = subprocess.run(["bash", "-e", "-c", _script("Find a tag whose release is not finished", "run")], env=env)
     assert ("stops" if done.returncode else output.read_text().strip().replace("tag=", "")) == expected
 
 
@@ -131,8 +178,9 @@ def test_an_unpublished_tag_is_built_and_published_but_not_pushed():
 @pytest.mark.parametrize(
     "step, line",
     [
-        ("Find a tag that is not on PyPI", "id: unpublished"),
-        ("Find a tag that is not on PyPI", "LATEST_TAG: ${{ steps.sync.outputs.latest_tag }}"),
+        ("Find a tag whose release is not finished", "id: unpublished"),
+        ("Find a tag whose release is not finished", "LATEST_TAG: ${{ steps.sync.outputs.latest_tag }}"),
+        ("Find a tag whose release is not finished", "GH_TOKEN: ${{ github.token }}"),
         ("Determine version bump", "UNPUBLISHED_TAG: ${{ steps.unpublished.outputs.tag }}"),
         ("Check out the unpublished tag", "TAG: ${{ steps.unpublished.outputs.tag }}"),
         (
