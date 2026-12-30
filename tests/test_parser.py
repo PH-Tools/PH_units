@@ -46,3 +46,15 @@ def test_parse_string_with_units():
 
 def test_parse_string_no_value():
     assert parse_input("Missing Value") == ("", "MISSING VALUE")
+
+
+def test_parse_scientific_notation():
+    assert parse_input("1.234e+5") == ("1.234E+5", None)
+    assert parse_input("-.5E-2 ft2") == ("-.5E-2", "FT2")
+    assert parse_input("4e2Btu/hr-Ft2-F") == ("4E2", "BTU/HR-FT2-F")
+    assert parse_input(1e-7) == (str(1e-7).upper(), None)
+
+
+def test_exponent_requires_digits():
+    assert parse_input("2EER") == ("2", "EER")
+    assert parse_input("2e+") == ("2", "E+")

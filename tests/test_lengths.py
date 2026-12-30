@@ -70,6 +70,11 @@ def test_positive_inches_parsed_input():
     assert convert(*parse_input("4 IN"), "MM") == 101.6
 
 
+def test_scientific_notation_parsed_input():
+    value, unit = parse_input("1.2e-3m")
+    assert convert(value, unit, "MM") == pytest.approx(1.2)
+
+
 def test_negative_inches_parsed_input():
     assert convert(*parse_input("-3 IN"), "IN") == -3
     assert convert(*parse_input("-3 IN"), "FT") == -0.25
